@@ -4773,16 +4773,30 @@ function collapsePriceHistory(history) {
   return segs;
 }
 
+// D1 每條 SQL statement 最多 bind 100 個參數，IN (...) 超過就會噴 D1_ERROR: too many SQL variables。
+// 分批（每批 ≤ 90）並行查完再合併，確保唔會撞上限。
+const D1_IN_CHUNK = 90;
+export async function queryInChunks(items, runChunk, chunkSize = D1_IN_CHUNK) {
+  if (!items.length) return [];
+  const chunks = [];
+  for (let i = 0; i < items.length; i += chunkSize) chunks.push(items.slice(i, i + chunkSize));
+  const pages = await Promise.all(chunks.map(runChunk));
+  return pages.flat();
+}
+
 // 幫「睇過嘅放盤/租盤變動」個 list 逐個 ref_no 帶埋完整摺疊史（history 欄位）。
-// 呢批 list 通常得幾條（用戶自己 tick 過對應放盤嘅先會入嚟），批量攞唔會貴。
-async function attachPriceHistorySegments(db, rows, table) {
+// 呢批 list 通常得幾條（用戶自己 tick 過對應放盤嘅先會入嚟），但下架多起上嚟可以過百，所以要分批查。
+export async function attachPriceHistorySegments(db, rows, table) {
   const refNos = [...new Set(rows.map((r) => r.ref_no).filter(Boolean))];
   if (!refNos.length) return;
   const hasPsf = table === 'listing_price_history';
-  const { results } = await db.prepare(
-    `SELECT ref_no, snapshot_date, price, ${hasPsf ? 'price_per_ft, seen_until' : 'NULL AS price_per_ft, NULL AS seen_until'} FROM ${table}
-     WHERE ref_no IN (${refNos.map(() => '?').join(',')}) ORDER BY ref_no, snapshot_date ASC`
-  ).bind(...refNos).all();
+  const results = await queryInChunks(refNos, async (chunk) => {
+    const { results: part } = await db.prepare(
+      `SELECT ref_no, snapshot_date, price, ${hasPsf ? 'price_per_ft, seen_until' : 'NULL AS price_per_ft, NULL AS seen_until'} FROM ${table}
+       WHERE ref_no IN (${chunk.map(() => '?').join(',')}) ORDER BY ref_no, snapshot_date ASC`
+    ).bind(...chunk).all();
+    return part || [];
+  });
   const byRef = new Map();
   for (const r of results) {
     if (!byRef.has(r.ref_no)) byRef.set(r.ref_no, []);
@@ -10810,8 +10824,12 @@ export default {
         const body = await request.json().catch(() => ({}));
         const ids = [...new Set((Array.isArray(body.ids) ? body.ids : []).map(Number))].filter((n) => Number.isInteger(n) && n > 0).slice(0, 200);
         if (!ids.length) return json(400, { error: "參數唔啱" });
-        const { results: own } = await db.prepare(
-          `SELECT id FROM viewings WHERE account_id = ? AND id IN (${ids.map(() => "?").join(",")})`).bind(session.account_id, ...ids).all();
+        const own = await queryInChunks(ids, async (chunk) => {
+          const { results } = await db.prepare(
+            `SELECT id FROM viewings WHERE account_id = ? AND id IN (${chunk.map(() => "?").join(",")})`
+          ).bind(session.account_id, ...chunk).all();
+          return results || [];
+        });
         const merged = [...new Set([...(await getTodoDismissed(db, session.account_id)), ...own.map((r) => r.id)])].slice(-1000);
         await db.prepare("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
           .bind(`todo_dismissed_${session.account_id}`, JSON.stringify(merged)).run();

@@ -1,6 +1,7 @@
 import { describe, it, expect } from "vitest";
 import { scrapeRicacorpListings, scrapeHkpListings, hsUnitParts, hsBlockKey, hsNameVariants, pickRotationEstates, apiRateKeys, rateLimited,
-  parsePublicSearch, PUB_AREAS, pubCacheKey, archiveVariants, cleanShareOpts, shareViewingPayload, centanetThumb, normCentanet, midlandThumb, normMidHkp, normRicacorp, isPubParking } from "../index.js";
+  parsePublicSearch, PUB_AREAS, pubCacheKey, archiveVariants, cleanShareOpts, shareViewingPayload, centanetThumb, normCentanet, midlandThumb, normMidHkp, normRicacorp, isPubParking,
+  queryInChunks, attachPriceHistorySegments } from "../index.js";
 import { readFileSync } from "node:fs";
 
 // ── Pure helpers extracted inline (no DB/fetch deps) ──────────────────────
@@ -654,5 +655,46 @@ describe("睇樓分享：只回白名單欄位，分析一律唔回", () => {
   });
   it("租盤唔回管理費", () => {
     expect(shareViewingPayload({ ...v, deal_type: "R", price: 20000 }, cleanShareOpts({ price: 1 }), {}, null, 0).mgmt_fee).toBeNull();
+  });
+});
+
+describe("D1 IN 分批查詢（避免 >100 參數爆 SQLITE_ERROR）", () => {
+  it("queryInChunks：205 個 item 分成 3 批（90/90/25）並合併結果", async () => {
+    const items = Array.from({ length: 205 }, (_, i) => i + 1);
+    const sizes = [];
+    const out = await queryInChunks(items, async (chunk) => {
+      sizes.push(chunk.length);
+      return chunk.map((n) => n * 2);
+    });
+    expect(sizes).toEqual([90, 90, 25]);
+    expect(out).toHaveLength(205);
+    expect(out[204]).toBe(410);
+  });
+
+  it("attachPriceHistorySegments：超過 100 個 ref_no 唔會一次過 bind 超過 90 個參數", async () => {
+    const batchSizes = [];
+    const mockDb = {
+      prepare: () => ({
+        bind: (...args) => ({
+          all: async () => {
+            batchSizes.push(args.length);
+            return {
+              results: args.map((ref) => ({
+                ref_no: ref,
+                snapshot_date: "2026-11-25",
+                price: 5000000,
+                price_per_ft: 12000,
+                seen_until: "2026-11-25",
+              })),
+            };
+          },
+        }),
+      }),
+    };
+    const rows = Array.from({ length: 195 }, (_, i) => ({ ref_no: `R${i}` }));
+    await attachPriceHistorySegments(mockDb, rows, "listing_price_history");
+    expect(batchSizes).toEqual([90, 90, 15]);
+    expect(rows[0].history).toHaveLength(1);
+    expect(rows[194].history[0].price).toBe(5000000);
   });
 });
