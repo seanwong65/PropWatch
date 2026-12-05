@@ -296,78 +296,103 @@ async function hsBlockList(errs = null) {
   return hsBlockListCache;
 }
 
-async function findBlockCode(estateCode, blockNum, phase = null, errs = null) {
+async function findBlockCandidates(estateCode, blockNum, phase = null, hint = null, errs = null) {
   const list = await hsBlockList(errs);
-  if (!list) return null;
+  if (!list) return [];
   const isNumeric = /^\d+$/.test(blockNum);
   for (const area of list.areas || []) {
     for (const dist of area.districts || []) {
       for (const estate of dist.estates || []) {
-        if (estate.estateCode === String(estateCode)) {
-          let blocks = estate.blocks || [];
-          // 「N期」屋苑：座名前綴係「N期--」，先收窄去嗰一期（冇對應前綴就唔收窄）
-          if (phase) {
-            const scoped = blocks.filter((b) => String(b.blockChinesename || "").startsWith(`${phase}期`));
-            if (scoped.length) blocks = scoped;
-          }
-          const block = isNumeric
-            ? blocks.find(b =>
-                b.blockChinesename === `第${blockNum}座` ||
-                b.blockChinesename?.includes(`第${blockNum}座`) ||
-                b.blockName === `Block/Tower ${blockNum}`
-              )
-            : blocks.find(b => {
-                const cn = b.blockChinesename || '';
-                const en = b.blockName || '';
-                // Exact match or stripped 座 suffix
-                if (cn === blockNum || cn === blockNum + '座' || cn.replace(/座$/, '') === blockNum) return true;
-                if (en === blockNum || en === blockNum + '座') return true;
-                // Multi-phase format: "I期--B座" or "Phase I--Block/Tower B"
-                const cnLast = cn.split('--').pop() || '';
-                const enLast = en.split('--').pop() || '';
-                if (cnLast === blockNum + '座' || cnLast.replace(/座$/, '') === blockNum) return true;
-                if (enLast === `Block/Tower ${blockNum}` || enLast === blockNum) return true;
-                return false;
-              }) || ((estate.blocks || []).length === 1 ? estate.blocks[0] : null);
-          return block ? { blockCode: block.blockCode, carpark: block.coveredCarpark || "0" } : null;
+        if (estate.estateCode !== String(estateCode)) continue;
+        let blocks = estate.blocks || [];
+        // 「N期」屋苑：座名前綴係「N期--」，先收窄去嗰一期（冇對應前綴就唔收窄）
+        if (phase) {
+          const scoped = blocks.filter((b) => String(b.blockChinesename || "").startsWith(`${phase}期`));
+          if (scoped.length) blocks = scoped;
         }
+        const matched = blocks.filter((b) => {
+          const cn = (b.blockChinesename || "").trim();
+          const en = (b.blockName || "").trim();
+          const cnLast = (cn.split("--").pop() || "").trim();
+          const enLast = (en.split("--").pop() || "").trim();
+          if (isNumeric) {
+            const cnBase = cnLast.replace(/\s+[^\s]+$/, ""); // e.g. "第1座 鑽岸" -> "第1座"
+            if (cnLast === `第${blockNum}座` || cnBase === `第${blockNum}座`) return true;
+            if (enLast === `Block/Tower ${blockNum}` || enLast.startsWith(`Block/Tower ${blockNum} `)) return true;
+            return false;
+          }
+          const bn = String(blockNum).toUpperCase();
+          const cnStripped = cn.replace(/\s*座$/, "").toUpperCase();
+          const cnLastStripped = cnLast.replace(/\s*座$/, "").toUpperCase();
+          if (cn.toUpperCase() === bn || cnStripped === bn) return true;
+          if (cnLast.toUpperCase() === bn || cnLastStripped === bn || cnLastStripped === `T${bn}`) return true;
+          if (en.toUpperCase() === bn || enLast.toUpperCase() === `BLOCK/TOWER ${bn}` || enLast.toUpperCase() === bn || enLast.toUpperCase() === `T${bn}`) return true;
+          return false;
+        });
+        if (!matched.length && (estate.blocks || []).length === 1) {
+          matched.push(estate.blocks[0]);
+        }
+        if (hint && matched.length > 1) {
+          const h = String(hint).toLowerCase();
+          matched.sort((a, b) => {
+            const am = `${a.blockChinesename || ""} ${a.blockName || ""}`.toLowerCase().includes(h) ? 0 : 1;
+            const bm = `${b.blockChinesename || ""} ${b.blockName || ""}`.toLowerCase().includes(h) ? 0 : 1;
+            return am - bm;
+          });
+        }
+        return matched.map((b) => ({ blockCode: b.blockCode, carpark: b.coveredCarpark || "0" }));
       }
     }
   }
-  return null;
+  return [];
 }
 
 // 回傳 { v, reason }：reason = no_estate（恒生冇呢個屋苑）／no_block（搵唔到座）／
 // no_unit（冇呢個單位估值）／error（外抓失敗：5xx、429、連線錯——唔係「恒生冇」，朋友屋企會自動重試）。
 // 朋友屋企用嚟顯示「點解查唔到」。其他 caller（getHangSengValuation）淨係讀 v，失敗照舊當冇值。
-async function hsLookup(estateName, blockNum, floorNum, flatLetter) {
+async function hsLookup(estateName, blockNum, floorNum, flatLetter, opts = null) {
   const errs = { failed: false };
   const estate = await hsKeywordSearch(estateName, errs);
   if (!estate) return { v: null, reason: errs.failed ? "error" : "no_estate" };
-  const blockInfo = await findBlockCode(estate.estateCode, blockNum, estate.phase, errs);
-  if (!blockInfo) return { v: null, reason: errs.failed ? "error" : "no_block" };
-  const body = {
-    area: String(estate.areaCode),
-    district: String(estate.districtCode),
-    estate: String(estate.estateCode),
-    block: String(blockInfo.blockCode),
-    floor: String(floorNum),
-    flat: String(flatLetter),
-    carpark: 0,
-    tcKnowledge: "on",
-    openCarpark: 0,
-  };
-  let res;
-  try { res = await fetch(`${HS_API}/valuation`, { method: "POST", headers: HS_HEADERS, body: JSON.stringify(body) }); }
-  catch (_) { return { v: null, reason: "error" }; }
-  if (!res.ok) return { v: null, reason: hsTransient(res.status) ? "error" : "no_unit" };
-  const data = await res.json();
-  const result = Array.isArray(data) ? data[0] : data;
-  if (result?.errorCode || result?.fieldName || !result?.price) return { v: null, reason: "no_unit" };
-  return { v: { price: result.price, saleableArea: result.saleableArea, valuationDate: result.valuationDate }, reason: null };
+  const candidates = await findBlockCandidates(estate.estateCode, blockNum, estate.phase, opts?.hint || null, errs);
+  if (!candidates.length) return { v: null, reason: errs.failed ? "error" : "no_block" };
+  let hadError = false;
+  let areaMismatchFallback = null;
+  const targetArea = Number(opts?.sizeNet) || 0;
+  for (const blockInfo of candidates) {
+    const body = {
+      area: String(estate.areaCode),
+      district: String(estate.districtCode),
+      estate: String(estate.estateCode),
+      block: String(blockInfo.blockCode),
+      floor: String(floorNum),
+      flat: String(flatLetter),
+      carpark: 0,
+      tcKnowledge: "on",
+      openCarpark: 0,
+    };
+    let res;
+    try { res = await fetch(`${HS_API}/valuation`, { method: "POST", headers: HS_HEADERS, body: JSON.stringify(body) }); }
+    catch (_) { hadError = true; continue; }
+    if (!res.ok) { if (hsTransient(res.status)) hadError = true; continue; }
+    const data = await res.json();
+    const result = Array.isArray(data) ? data[0] : data;
+    if (result?.errorCode || result?.fieldName || !result?.price) continue;
+    const v = { price: result.price, saleableArea: result.saleableArea, valuationDate: result.valuationDate };
+    // 多期同座號（例如日出康城 4 個 2A座）：若有成交實用面積作參考，相差 >15% 先試埋下一期，唔中先退而求其次
+    if (targetArea > 0 && Number(v.saleableArea) > 0 && candidates.length > 1) {
+      if (Math.abs(Number(v.saleableArea) - targetArea) / targetArea > 0.15) {
+        if (!areaMismatchFallback) areaMismatchFallback = v;
+        continue;
+      }
+    }
+    return { v, reason: null };
+  }
+  if (areaMismatchFallback) return { v: areaMismatchFallback, reason: null };
+  return { v: null, reason: hadError ? "error" : "no_unit" };
 }
-async function getHangSengValuation(estateName, blockNum, floorNum, flatLetter) {
-  return (await hsLookup(estateName, blockNum, floorNum, flatLetter)).v;
+async function getHangSengValuation(estateName, blockNum, floorNum, flatLetter, opts = null) {
+  return (await hsLookup(estateName, blockNum, floorNum, flatLetter, opts)).v;
 }
 
 // 寫入恒生估值：最新值（hangseng_valuations）＋ 每日最多一筆歷史
@@ -424,11 +449,44 @@ export function hsBlockKey(building) {
 }
 
 // 樓層抽數字、室去走「室／層／樓」。拆唔到就唔查（前端都唔會出「查估值」掣）。
+// 額外處理多期屋苑（例如日出康城）常見格式：
+//   · 「7座 (左翼)」「6座 L」「1座 R (鑽岸)」→ 翼別 L/R 併入 flat 前面（B → LB），座號變 7/6/1
+//   · 「佛羅倫斯 (1座-右翼)」→ 座號 1、wing R、hint 首都
+//   · 「3座 (3B)」「5座 (5A)」→ 括號內先係真正座號（3B／5A）
+const HS_PHASE_HINTS = ["鑽岸", "翠堤", "珀峰", "晶巒", "首都", "領都", "領峯", "領凱", "緻藍天", "晉海", "MALIBU", "LP6", "MONTARA", "SEA TO SKY", "MARINI", "LP10"];
 export function hsUnitParts(building, floor, unit) {
-  const block = hsBlockKey(building);
+  let rawB = String(building || "").trim();
   const fl = (floor || "").match(/\d+/)?.[0] || "";
-  const flat = (unit || "").replace(/[室層樓]/g, "").trim();
-  return block && fl && flat ? { block, floor: fl, flat } : null;
+  let flat = (unit || "").replace(/[室層樓]/g, "").trim();
+  if (!rawB || !fl || !flat) return null;
+
+  let wing = "";
+  if (/左翼|\bL\b/i.test(rawB)) wing = "L";
+  else if (/右翼|\bR\b/i.test(rawB)) wing = "R";
+
+  let hint = null;
+  if (/佛羅倫斯|威尼斯|米蘭|羅馬|都靈/.test(rawB)) hint = "首都";
+  else {
+    for (const h of HS_PHASE_HINTS) {
+      if (rawB.toUpperCase().includes(h.toUpperCase())) { hint = h; break; }
+    }
+  }
+
+  // 「3座 (3B)」「第2座 (2B)」→ 括號內係數字+字母座號時，優先用括號內座號
+  const subM = rawB.match(/[（(]\s*([0-9]+[A-Za-z])\s*[)）]/);
+  if (subM) {
+    rawB = subM[1];
+  } else {
+    // 「佛羅倫斯 (1座-右翼)」→ 抽括號內座號
+    const capM = rawB.match(/^[^0-9第]*[（(]\s*(第?\d+[A-Za-z]?座?)/);
+    if (capM) rawB = capM[1];
+  }
+  rawB = rawB.replace(/\s*[（(].*$/, "").replace(/\s+[LR]\s*$/i, "").trim();
+  const block = hsBlockKey(rawB);
+  if (!block) return null;
+
+  if (wing && /^[A-Za-z]$/.test(flat)) flat = wing + flat.toUpperCase();
+  return hint ? { block, floor: fl, flat, hint } : { block, floor: fl, flat };
 }
 
 // ── 插隊掃描（新屋苑／啱啱升級）────────────────────────────────────────
@@ -506,7 +564,7 @@ async function hsScanUnits(db, estateId) {
 }
 async function _hsScanUnitsUncached(db, estateId) {
   const { results } = await db.prepare(
-    "SELECT DISTINCT building, floor, unit FROM transactions WHERE estate_id = ? ORDER BY building, floor, unit"
+    "SELECT building, floor, unit, MAX(size_net) AS size_net FROM transactions WHERE estate_id = ? GROUP BY building, floor, unit ORDER BY building, floor, unit"
   ).bind(estateId).all();
   const seen = new Set(), units = [];
   for (const r of results) {
@@ -514,7 +572,8 @@ async function _hsScanUnitsUncached(db, estateId) {
     if (!p) continue;
     const k = `${p.block}|${p.floor}|${p.flat}`;
     if (seen.has(k)) continue;
-    seen.add(k); units.push(p);
+    seen.add(k);
+    units.push(r.size_net ? { ...p, sizeNet: r.size_net } : p);
   }
   return units;
 }
@@ -537,7 +596,7 @@ async function hsScanStep(db) {
            && Date.now() - startedAt < HS_SCAN_TIME_BUDGET_MS) {
       const u = units[off];
       try {
-        const v = await getHangSengValuation(pri.name, u.block, u.floor, u.flat);
+        const v = await getHangSengValuation(pri.name, u.block, u.floor, u.flat, u);
         if (v?.price) { await saveHangSengValuation(db, pri.estate_id, u.block, u.floor, u.flat, v); ok++; }
         else noResult++;
       } catch (e) {
@@ -583,7 +642,7 @@ async function hsScanStep(db) {
          && Date.now() - startedAt < HS_SCAN_TIME_BUDGET_MS) {
     const u = units[state.offset];
     try {
-      const v = await getHangSengValuation(state.name, u.block, u.floor, u.flat);
+      const v = await getHangSengValuation(state.name, u.block, u.floor, u.flat, u);
       if (v?.price) { await saveHangSengValuation(db, state.estateId, u.block, u.floor, u.flat, v); state.ok++; }
       else state.noResult++;       // 恒生冇呢個單位（例如座號對唔到）——同手動查一樣當冇結果
     } catch (e) {
@@ -9130,7 +9189,9 @@ export default {
         // 每日自動估值掃嘅單位包括呢啲成交，唔配就喺成交表見唔到。
         for (const t of txns) {
           if (t.hs_price != null) continue;
-          const saved = valMap.get(`${hsBlockKey(t.building)}|${(t.floor || '').match(/\d+/)?.[0] || ''}|${(t.unit || '').replace(/[室層樓]/g, '').trim()}`);
+          const p = hsUnitParts(t.building, t.floor, t.unit);
+          const saved = valMap.get(`${hsBlockKey(t.building)}|${(t.floor || '').match(/\d+/)?.[0] || ''}|${(t.unit || '').replace(/[室層樓]/g, '').trim()}`)
+            || (p ? valMap.get(`${p.block}|${p.floor}|${p.flat}`) : null);
           if (saved) { t.hs_price = saved.price; t.hs_date = saved.valuation_date; }
         }
 
