@@ -698,3 +698,22 @@ describe("D1 IN 分批查詢（避免 >100 參數爆 SQLITE_ERROR）", () => {
     expect(rows[194].history[0].price).toBe(5000000);
   });
 });
+
+describe("hsUnitParts：多期屋苑翼別／括號座號／期數線索", () => {
+  it("7座 (左翼) + B室 → block=7, flat=LB", () => {
+    expect(hsUnitParts("7座 (左翼)", "20樓", "B室")).toEqual({ block: "7", floor: "20", flat: "LB" });
+  });
+  it("6座 L + A室 → block=6, flat=LA；已經係 LA室 唔會變 LLA", () => {
+    expect(hsUnitParts("6座 L", "15樓", "A室")).toEqual({ block: "6", floor: "15", flat: "LA" });
+    expect(hsUnitParts("11座", "25樓", "LA室")).toEqual({ block: "11", floor: "25", flat: "LA" });
+  });
+  it("1座 R (鑽岸) + D室 → block=1, flat=RD, hint=鑽岸", () => {
+    expect(hsUnitParts("1座 R (鑽岸)", "12樓", "D室")).toEqual({ block: "1", floor: "12", flat: "RD", hint: "鑽岸" });
+  });
+  it("佛羅倫斯 (1座-右翼) + D室 → block=1, flat=RD, hint=首都", () => {
+    expect(hsUnitParts("佛羅倫斯 (1座-右翼)", "11樓", "D室")).toEqual({ block: "1", floor: "11", flat: "RD", hint: "首都" });
+  });
+  it("3座 (3B) + F室 → 優先用括號內 3B", () => {
+    expect(hsUnitParts("3座 (3B)", "23樓", "F室")).toEqual({ block: "3B", floor: "23", flat: "F" });
+  });
+});
