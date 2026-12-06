@@ -695,6 +695,48 @@ async function sha256(text) {
   return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, "0")).join("");
 }
 
+// 恆定時間字串比較（防 timing side-channel 猜 hash／OTP）
+export function timingSafeEq(a, b) {
+  const sa = String(a ?? ""), sb = String(b ?? "");
+  const ea = new TextEncoder().encode(sa);
+  const eb = new TextEncoder().encode(sb);
+  const len = Math.max(ea.length, eb.length);
+  let diff = ea.length ^ eb.length;
+  for (let i = 0; i < len; i++) diff |= (ea[i] || 0) ^ (eb[i] || 0);
+  return diff === 0;
+}
+
+// 密碼雜湊：PBKDF2-HMAC-SHA256（35,000 次迭代 + 16-byte 隨機 salt；兼顧 Cloudflare Workers Free 10ms CPU 硬上限，實測 ~2.5ms）。
+// 格式：pbkdf2$35000$<saltHex>$<hashHex>。舊帳戶嘅無 salt SHA-256 喺下次成功登入時無縫自動升級，唔會踢人登出。
+const PBKDF2_ITERS = 35000;
+export async function hashPassword(password) {
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const keyMat = await crypto.subtle.importKey("raw", new TextEncoder().encode(String(password)), "PBKDF2", false, ["deriveBits"]);
+  const bits = await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt, iterations: PBKDF2_ITERS }, keyMat, 256);
+  const toHex = (u8) => Array.from(u8).map((b) => b.toString(16).padStart(2, "0")).join("");
+  return `pbkdf2$${PBKDF2_ITERS}$${toHex(salt)}$${toHex(new Uint8Array(bits))}`;
+}
+
+export async function verifyPassword(password, storedHash) {
+  const sh = String(storedHash || "");
+  if (sh.startsWith("pbkdf2$")) {
+    const parts = sh.split("$");
+    if (parts.length !== 4) return { ok: false, needsUpgrade: false };
+    const iters = Number(parts[1]);
+    if (!Number.isInteger(iters) || iters < 1000 || iters > 1000000 || !/^[0-9a-f]{32}$/.test(parts[2])) {
+      return { ok: false, needsUpgrade: false };
+    }
+    const salt = new Uint8Array(parts[2].match(/../g).map((h) => parseInt(h, 16)));
+    const keyMat = await crypto.subtle.importKey("raw", new TextEncoder().encode(String(password)), "PBKDF2", false, ["deriveBits"]);
+    const bits = await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt, iterations: iters }, keyMat, 256);
+    const hex = Array.from(new Uint8Array(bits)).map((b) => b.toString(16).padStart(2, "0")).join("");
+    return { ok: timingSafeEq(hex, parts[3]), needsUpgrade: false };
+  }
+  const legacy = await sha256(String(password));
+  const ok = timingSafeEq(legacy, sh);
+  return { ok, needsUpgrade: ok };
+}
+
 // ── 全局 security／額度參數 ──────────────────────────────────────────────────
 // settings 表 sec_* key，code 有 default。特登唔擺入 per-account ⚙️
 // CONFIG_DEFS——否則用戶可以自己較大自己個上限。**admin 先改得**
@@ -733,6 +775,8 @@ const SEC_DEFS = [
     desc: "免費用戶可以記低幾多個「朋友屋企」。每個會外抓過往成交同恒生估值，所以要有上限（2026-10-24 起免費版可用）。" },
   { key: "sec_usage_alert_hits", def: 3000, min: 100, max: 100000, label: "異常用量警報：每帳戶每日 API 次數",
     desc: "同一個帳戶一日內 call API 超過呢個數，就 Telegram 通知 admin（每帳戶每日最多一次），用嚟發現有人用帳戶抽數據。admin 帳戶唔計。" },
+  { key: "sec_usage_alert_data_hits", def: 400, min: 50, max: 50000, label: "異常用量警報：每帳戶每日數據查詢次數",
+    desc: "同一個帳戶一日內讀取核心資產路由（放盤、成交、趨勢、價格歷史、估值、進階搜尋）超過呢個數，即記安全日誌並發 Telegram 警報，防慢速爬蟲。" },
   { key: "sec_usage_alert_estates", def: 25, min: 3, max: 1000, label: "異常用量警報：每帳戶每日讀取屋苑數",
     desc: "同一個帳戶一日內讀取（/api/estates/<id>/…）超過呢個數量嘅唔同屋苑，就 Telegram 通知 admin。收費版追蹤上限 15，正常用戶唔會超過。" },
   { key: "sec_free_hs_trials", def: 20, min: 0, max: 500, label: "免費版：恒生估值試查總上限",
@@ -1027,7 +1071,7 @@ let _authTablesReady = false;
 // 而家 settings.schema_version 同 SCHEMA_VERSION 一樣就當全部 DDL 做齊，直接跳過（cold 只多 1 次往返）。
 // ⚠️ 加／改任何 ensure*（新表、新欄、新 index）一定要 bump SCHEMA_VERSION，否則 production 唔會行嗰段 DDL。
 // 版本唔同嗰次（deploy 之後第一個 request）會逐個行晒再寫返版本。
-const SCHEMA_VERSION = "2026-11-01a";   // 11-01：accounts.trial
+const SCHEMA_VERSION = "2026-12-06a";   // 12-06：security_events + api_usage.data_hits
 let _schemaP = null;
 function markSchemaReady() {
   _authTablesReady = _multiAccountDDLReady = _priceSeenReady = _listingSpanReady = true;
@@ -1039,10 +1083,11 @@ function ensureSchema(db) {
   return (_schemaP = (async () => {
     const row = await db.prepare("SELECT value FROM settings WHERE key = 'schema_version'").first().catch(() => null);
     if (row?.value === SCHEMA_VERSION) { markSchemaReady(); return; }
-    await ensureAuthTables(db); await ensureSourceColumns(db); await ensureMultiAccount(db); await ensureBilling(db);
+    await ensureAuthTables(db); await ensureSourceColumns(db); await ensureSystemParams(db); await ensureRentalTables(db);
+    await ensureMultiAccount(db); await ensureBilling(db);
     await ensurePriceSeen(db); await ensureListingSpan(db); await ensureDailyEmailLog(db); await ensureFeedbackTable(db);
-    for (const f of [ensureHsScanPriority, ensureHsFreeTries, ensureApiUsage, ensurePerfLog, ensureFavListings, ensureShares, ensurePhotoArchive, ensureTxnDedup, ensureSystemParams,
-                     ensureGroupOverrides, ensureManualRemoved, ensureRentalTables, ensureListingClicks, ensureViewingImages, ensureSyncLog]) await f(db);
+    for (const f of [ensureHsScanPriority, ensureHsFreeTries, ensureApiUsage, ensureSecurityLog, ensurePerfLog, ensureFavListings, ensureShares, ensurePhotoArchive, ensureTxnDedup,
+                     ensureGroupOverrides, ensureManualRemoved, ensureListingClicks, ensureViewingImages, ensureSyncLog]) await f(db);
     await db.prepare("INSERT INTO settings (key, value) VALUES ('schema_version', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
       .bind(SCHEMA_VERSION).run();
   })().catch((e) => { _schemaP = null; throw e; }));
@@ -1399,12 +1444,14 @@ async function authenticate(db, request) {
   if (!token) return null;
   const now = new Date().toISOString();
   const session = await db.prepare(
-    `SELECT s.*, a.username, a.expiry_date, a.role, a.tier,
+    `SELECT s.*, a.username, a.expiry_date, a.role, a.tier, a.is_active,
             a.current_period_end, a.stripe_subscription_id
      FROM sessions s JOIN accounts a ON a.id = s.account_id
      WHERE s.token = ? AND s.expires_at > ?`
   ).bind(token, now).first();
   if (!session) return null;
+  // 被停用帳戶（is_active = 0）即刻令所有現存 Bearer session 失效
+  if (session.is_active === 0) return null;
   if (session.expiry_date < now.slice(0, 10)) return null;
   // 人手開通（冇 stripe_subscription_id）可以帶到期日：current_period_end
   // 過咗就自動打回 free。真・Stripe 訂閱唔受呢度影響——嗰邊靠 webhook
@@ -4704,27 +4751,152 @@ async function _ensurePerfLog(db) {
 }
 const ensurePerfLog = onceDb(_ensurePerfLog);
 
-// ── 異常用量警報（2026-10-27）：防有人用帳戶慢慢抽數據 ─────────────────────────────
-// 每個 isolate 喺記憶體累積「帳戶 → 次數＋讀過嘅屋苑」，每 40 次或 60 秒先寫一次 D1（慳寫入額度）。
-// 寫完睇今日總數，超過 sec_usage_alert_hits／sec_usage_alert_estates 就 Telegram 通知 admin（每帳戶每日一次）。
-// 低用量帳戶嘅 buffer 可能冇機會 flush——無所謂，警報只關心高用量。
-async function _ensureApiUsage(db) {
+// ── 安全事件日誌＋入侵／爬蟲警報（2026-12-06）─────────────────────────────────
+// 雙軌記錄：① 每次一律寫 structured console.warn（Cloudflare Workers Logs 零 D1 成本）；
+// ② 經記憶體限流後寫入 D1 security_events（防攻擊者狂打未授權請求耗盡 D1 寫入額度），並對高危事件發 Telegram 警報。
+async function _ensureSecurityLog(db) {
   await db.batch([
-    db.prepare("CREATE TABLE IF NOT EXISTS api_usage (day TEXT NOT NULL, account_id INTEGER NOT NULL, hits INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (day, account_id)) WITHOUT ROWID"),
-    db.prepare("CREATE TABLE IF NOT EXISTS api_usage_estates (day TEXT NOT NULL, account_id INTEGER NOT NULL, estate_id INTEGER NOT NULL, PRIMARY KEY (day, account_id, estate_id)) WITHOUT ROWID"),
+    db.prepare(`CREATE TABLE IF NOT EXISTS security_events (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      kind TEXT NOT NULL,
+      severity TEXT NOT NULL,
+      ip TEXT,
+      account_id INTEGER,
+      actor TEXT,
+      route TEXT,
+      detail TEXT
+    )`),
+    db.prepare("CREATE INDEX IF NOT EXISTS idx_sec_events_created ON security_events(created_at DESC)"),
+    db.prepare("CREATE INDEX IF NOT EXISTS idx_sec_events_kind ON security_events(kind, created_at DESC)"),
   ]);
 }
+const ensureSecurityLog = onceDb(_ensureSecurityLog);
+
+const _secWriteWin = new Map();     // key -> { n, since }（每 5 分鐘同類同源最多寫 5 條入 D1）
+const _secCounterWin = new Map();   // key -> { n, since }（短時間累積次數觸發警報，例如單 IP 爆破／IDOR 探測）
+const _secAlertCooldown = new Map();// alertKey -> lastTs（同一個 isolate 15 分鐘內唔重複轟炸 Telegram）
+let _secGlobalMin = { min: 0, n: 0 };
+let _secPruneDay = "";
+
+export function secCounterHit(key, windowMs = 600000) {
+  const now = Date.now();
+  if (_secCounterWin.size > 2000) {
+    for (const [k, v] of _secCounterWin) if (now - v.since > windowMs) _secCounterWin.delete(k);
+  }
+  let cur = _secCounterWin.get(key);
+  if (!cur || now - cur.since > windowMs) {
+    cur = { n: 0, since: now };
+    _secCounterWin.set(key, cur);
+  }
+  cur.n++;
+  return cur.n;
+}
+
+function allowSecDbWrite(kind, actorKey) {
+  const now = Date.now();
+  const minBucket = Math.floor(now / 60000);
+  if (_secGlobalMin.min !== minBucket) _secGlobalMin = { min: minBucket, n: 0 };
+  if (_secGlobalMin.n >= 45) return false;   // 全局每分鐘最多寫 45 條安全 log 入 D1，絕對保住免費寫入額度
+  if (_secWriteWin.size > 1000) {
+    for (const [k, v] of _secWriteWin) if (now - v.since > 300000) _secWriteWin.delete(k);
+  }
+  const k = `${kind}|${actorKey || "?"}`;
+  let cur = _secWriteWin.get(k);
+  if (!cur || now - cur.since > 300000) {
+    cur = { n: 0, since: now };
+    _secWriteWin.set(k, cur);
+  }
+  if (cur.n >= 5) return false;
+  cur.n++;
+  _secGlobalMin.n++;
+  return true;
+}
+
+function recordSecEvent(db, env, ctx, ev, opts = {}) {
+  const payload = {
+    kind: String(ev.kind || "unknown").slice(0, 40),
+    severity: ev.severity || "warn",
+    ip: String(ev.ip || "").slice(0, 64) || null,
+    account_id: ev.account_id ? Number(ev.account_id) : null,
+    actor: ev.actor ? String(ev.actor).slice(0, 120) : null,
+    route: ev.route ? String(ev.route).slice(0, 160) : null,
+    detail: ev.detail ? String(ev.detail).slice(0, 400) : null,
+  };
+  console.warn(JSON.stringify({ sec_event: payload, ts: new Date().toISOString() }));
+  if (env?.IS_TEST_ENV && !opts.allowInTest) return;
+
+  const actorKey = payload.account_id ? `acc:${payload.account_id}` : `ip:${payload.ip || "?"}`;
+  const shouldWrite = opts.forceWrite || allowSecDbWrite(payload.kind, actorKey);
+  const job = (async () => {
+    if (shouldWrite && db) {
+      await ensureSecurityLog(db);
+      await db.prepare(
+        "INSERT INTO security_events (kind, severity, ip, account_id, actor, route, detail) VALUES (?,?,?,?,?,?,?)"
+      ).bind(payload.kind, payload.severity, payload.ip, payload.account_id, payload.actor, payload.route, payload.detail).run();
+      const today = hkDateStr();
+      if (_secPruneDay !== today) {
+        _secPruneDay = today;
+        await db.prepare("DELETE FROM security_events WHERE created_at < datetime('now', '-90 days')").run().catch(() => {});
+      }
+    }
+    if (opts.alertNow && env) {
+      const ak = opts.alertKey || `${payload.kind}:${actorKey}`;
+      const now = Date.now();
+      if ((_secAlertCooldown.get(ak) || 0) + 15 * 60000 > now) return;
+      _secAlertCooldown.set(ak, now);
+      if (db) {
+        const dKey = `sec_alert_${hkDateStr()}_${ak}`.slice(0, 120);
+        // 每 15 分鐘跨 isolate 去重：settings 存上次發送 timestamp
+        const prev = Number((await db.prepare("SELECT value FROM settings WHERE key = ?").bind(dKey).first().catch(() => null))?.value || 0);
+        if (prev && now - prev < 15 * 60000) return;
+        await db.prepare("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+          .bind(dKey, String(now)).run().catch(() => {});
+      }
+      const who = [
+        payload.account_id ? `帳戶 #${payload.account_id}` : null,
+        payload.actor ? maskEmail(payload.actor) : null,
+        payload.ip ? `IP ${payload.ip}` : null,
+      ].filter(Boolean).join(" · ");
+      await sendTelegram(env, [
+        `🚨 搵樓日記安全警報（${payload.kind}）`,
+        who || "未知來源",
+        payload.route ? `路由：${payload.route}` : null,
+        payload.detail || null,
+      ].filter(Boolean).join("\n")).catch((e) => console.error("[sec-tg]", e?.message || e));
+    }
+  })().catch((e) => console.error("[sec-log]", e?.message || e));
+  if (ctx?.waitUntil) ctx.waitUntil(job);
+}
+
+// ── 異常用量警報（2026-10-27；2026-12-06 強化防慢速抽數據）──────────────────────
+// 每個 isolate 喺記憶體累積「帳戶 → 總次數＋核心數據查詢次數＋讀過嘅屋苑」，每 10 次或 15 秒就寫一次 D1（杜絕慢速爬蟲趁 isolate 回收走甩）。
+// 寫完睇今日總數，超過 sec_usage_alert_hits／sec_usage_alert_data_hits／sec_usage_alert_estates 就記 security_events 並 Telegram 通知 admin。
+async function _ensureApiUsage(db) {
+  await db.batch([
+    db.prepare("CREATE TABLE IF NOT EXISTS api_usage (day TEXT NOT NULL, account_id INTEGER NOT NULL, hits INTEGER NOT NULL DEFAULT 0, data_hits INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (day, account_id)) WITHOUT ROWID"),
+    db.prepare("CREATE TABLE IF NOT EXISTS api_usage_estates (day TEXT NOT NULL, account_id INTEGER NOT NULL, estate_id INTEGER NOT NULL, PRIMARY KEY (day, account_id, estate_id)) WITHOUT ROWID"),
+  ]);
+  await db.prepare("ALTER TABLE api_usage ADD COLUMN data_hits INTEGER NOT NULL DEFAULT 0").run().catch(() => {});
+}
 const ensureApiUsage = onceDb(_ensureApiUsage);
-const _usageBuf = new Map();   // account_id → { hits, estates:Set, since, email, tier }
-function trackUsage(db, env, ctx, session, path) {
+const DATA_ROUTE_RE = /^\/api\/(estates\/\d+\/(listings|rental-listings|transactions|rental-transactions|trends|rental-trends|line-history|week-changes|day-changes)|listings\/.+\/history|adv-search|listing-history-tags|hangseng-valuation|hangseng-valuation-history|estate-comps|bargain-radar)/;
+const _usageBuf = new Map();   // account_id → { hits, dataHits, estates:Set, since, name, tier, ip }
+function trackUsage(db, env, ctx, session, path, searchParams = null, clientIp = null) {
   if (!session || isAdminSession(session) || !path.startsWith("/api/")) return;
   const aid = session.account_id;
   let u = _usageBuf.get(aid);
-  if (!u) { u = { hits: 0, estates: new Set(), since: Date.now(), name: session.username || String(aid), tier: session.tier || "free" }; _usageBuf.set(aid, u); }
+  if (!u) { u = { hits: 0, dataHits: 0, estates: new Set(), since: Date.now(), name: session.username || String(aid), tier: session.tier || "free", ip: clientIp }; _usageBuf.set(aid, u); }
   u.hits++;
+  if (clientIp) u.ip = clientIp;
+  if (DATA_ROUTE_RE.test(path)) u.dataHits++;
   const m = path.match(/^\/api\/estates\/(\d+)\//);
   if (m) u.estates.add(Number(m[1]));
-  if (u.hits < 40 && Date.now() - u.since < 60000) return;
+  else if (searchParams) {
+    const qid = Number(searchParams.get("estate_id") || searchParams.get("estateId") || 0);
+    if (Number.isInteger(qid) && qid > 0) u.estates.add(qid);
+  }
+  if (u.hits < 10 && Date.now() - u.since < 15000) return;
   _usageBuf.delete(aid);
   const job = flushUsage(db, env, ctx, aid, u).catch((e) => console.error("[usage]", e?.message || e));
   if (ctx?.waitUntil) ctx.waitUntil(job);
@@ -4732,17 +4904,25 @@ function trackUsage(db, env, ctx, session, path) {
 async function flushUsage(db, env, ctx, aid, u) {
   await ensureApiUsage(db);
   const day = hkDateStr();
-  const stmts = [db.prepare("INSERT INTO api_usage (day, account_id, hits) VALUES (?, ?, ?) ON CONFLICT(day, account_id) DO UPDATE SET hits = hits + excluded.hits").bind(day, aid, u.hits)];
+  const stmts = [db.prepare(
+    "INSERT INTO api_usage (day, account_id, hits, data_hits) VALUES (?, ?, ?, ?) ON CONFLICT(day, account_id) DO UPDATE SET hits = hits + excluded.hits, data_hits = data_hits + excluded.data_hits"
+  ).bind(day, aid, u.hits, u.dataHits || 0)];
   for (const e of [...u.estates].slice(0, 50)) stmts.push(db.prepare("INSERT OR IGNORE INTO api_usage_estates (day, account_id, estate_id) VALUES (?, ?, ?)").bind(day, aid, e));
   await db.batch(stmts);
   const t = await db.prepare(
-    "SELECT hits, (SELECT COUNT(*) FROM api_usage_estates WHERE day = ?1 AND account_id = ?2) AS estates FROM api_usage WHERE day = ?1 AND account_id = ?2").bind(day, aid).first();
+    "SELECT hits, COALESCE(data_hits, 0) AS data_hits, (SELECT COUNT(*) FROM api_usage_estates WHERE day = ?1 AND account_id = ?2) AS estates FROM api_usage WHERE day = ?1 AND account_id = ?2"
+  ).bind(day, aid).first();
   const sc = await getSecCfg(db);
-  if (!t || (t.hits <= sc.sec_usage_alert_hits && t.estates <= sc.sec_usage_alert_estates)) return;
+  if (!t || (t.hits <= sc.sec_usage_alert_hits && t.data_hits <= sc.sec_usage_alert_data_hits && t.estates <= sc.sec_usage_alert_estates)) return;
   try { await db.prepare("INSERT INTO settings (key, value) VALUES (?, ?)").bind(`usage_alert_${day}_${aid}`, new Date().toISOString()).run(); }
   catch (_) { return; }   // 今日已經通知過
   const acc = await db.prepare("SELECT email, tier FROM accounts WHERE id = ?").bind(aid).first().catch(() => null);
-  notifyOwner(env, ctx, `⚠️ 搵樓日記：異常用量\n帳戶 #${aid} ${maskEmail(acc?.email || u.name)}（${acc?.tier || u.tier}）\n今日 API ${t.hits} 次（上限 ${sc.sec_usage_alert_hits}）、讀取 ${t.estates} 個屋苑（上限 ${sc.sec_usage_alert_estates}）\n可能有人用帳戶抽數據；admin 可以停用帳戶。`);
+  const summary = `今日總 API ${t.hits} 次（上限 ${sc.sec_usage_alert_hits}）、核心數據查詢 ${t.data_hits} 次（上限 ${sc.sec_usage_alert_data_hits}）、讀取 ${t.estates} 個屋苑（上限 ${sc.sec_usage_alert_estates}）`;
+  recordSecEvent(db, env, ctx, {
+    kind: "high_usage", severity: "high", ip: u.ip, account_id: aid, actor: acc?.email || u.name,
+    route: "API aggregate", detail: summary,
+  }, { forceWrite: true });
+  notifyOwner(env, ctx, `🚨 搵樓日記：疑似批量抽數據／異常用量\n帳戶 #${aid} ${maskEmail(acc?.email || u.name)}（${acc?.tier || u.tier}）${u.ip ? ` · IP ${u.ip}` : ""}\n${summary}\n可能有人用帳戶抽數據；admin 可以停用帳戶（is_active=0 會即時踢走現有登入）。`);
 }
 
 function notifyOwner(env, ctx, text) {
@@ -7550,12 +7730,18 @@ export default {
           || path === "/api/forgot-otp" || path === "/api/reset-password") {
         // 認證入口：per-IP 較嚴（擋暴力試密碼／狂開帳戶／狂寄重設信）
         if (rateLimited(`auth:${clientIp}`, sec.sec_auth_rpm)) {
+          const n = secCounterHit(`rl_auth:${clientIp}`);
+          recordSecEvent(db, env, ctx, { kind: "rate_limit", severity: n >= 10 ? "high" : "warn", ip: clientIp, route: `${method} ${path}`, detail: `認證入口觸發限速（累積 ${n} 次）` }, { alertNow: n === 10 });
           return json(429, { error: "請求太頻密，請一分鐘後再試" });
         }
       } else if (path.startsWith("/api/")) {
         // 一般 API：先 per-IP 總上限（無論帶唔帶、帶乜 token），再 per-token（擋高速抽數據）
         const k = apiRateKeys(request.headers.get("Authorization"), clientIp);
         if (rateLimited(k.ip, sec.sec_ip_rpm) || (k.tok && rateLimited(k.tok, sec.sec_api_rpm))) {
+          const n = secCounterHit(`rl_api:${clientIp}`);
+          if (n === 1 || n === 10 || n % 50 === 0) {
+            recordSecEvent(db, env, ctx, { kind: "rate_limit", severity: n >= 10 ? "high" : "warn", ip: clientIp, route: `${method} ${path}`, detail: `API 觸發限速（累積 ${n} 次）` }, { alertNow: n === 10 });
+          }
           return json(429, { error: "請求太頻密，請稍後再試" });
         }
       }
@@ -7597,7 +7783,11 @@ export default {
         let sh;
         try { sh = await db.prepare("SELECT * FROM viewing_shares WHERE token = ? AND revoked_at IS NULL").bind(t).first(); }
         catch (_) { return gone(); }   // 表都未有
-        if (!sh) return gone();
+        if (!sh) {
+          const n = secCounterHit(`share_miss:${clientIp}`);
+          if (n >= 5) recordSecEvent(db, env, ctx, { kind: "share_probe", severity: n >= 8 ? "high" : "warn", ip: clientIp, route: `${method} ${path}`, detail: `連續試錯分享 token（${n} 次）` }, { alertNow: n === 8 });
+          return gone();
+        }
         let ids = [];
         try { ids = (JSON.parse(sh.viewing_ids) || []).map(Number).filter((n) => Number.isInteger(n) && n > 0).slice(0, 50); } catch (_) {}
         if (!ids.length) return gone();
@@ -7665,7 +7855,11 @@ export default {
         const ok = await stripeVerifySignature(
           raw, request.headers.get("Stripe-Signature") || "", env.STRIPE_WEBHOOK_SECRET
         );
-        if (!ok) return json(400, { error: "signature verification failed" });
+        if (!ok) {
+          const n = secCounterHit(`wh_sig:${clientIp}`);
+          recordSecEvent(db, env, ctx, { kind: "webhook_bad_sig", severity: n >= 3 ? "high" : "warn", ip: clientIp, route: "POST /api/stripe-webhook", detail: `Stripe webhook 簽名驗證失敗（${n} 次）` }, { alertNow: n === 3 });
+          return json(400, { error: "signature verification failed" });
+        }
 
         let event;
         try { event = JSON.parse(raw); } catch { return json(400, { error: "invalid payload" }); }
@@ -7764,34 +7958,57 @@ export default {
         // who supplies the CORRECT password (i.e. the genuine owner).
         const BAD = { error: "電郵或密碼錯誤" };
         const account = await db.prepare("SELECT * FROM accounts WHERE email = ?").bind(emailNorm).first();
-        if (!account) return json(401, BAD);
+        if (!account) {
+          const ipN = secCounterHit(`login_ip:${clientIp}`);
+          recordSecEvent(db, env, ctx, { kind: "login_fail", severity: ipN >= 8 ? "high" : "info", ip: clientIp, actor: emailNorm, route: "POST /api/login", detail: `登入失敗（帳戶不存在；IP 累積 ${ipN} 次）` }, { alertNow: ipN === 8, alertKey: `login_ip:${clientIp}` });
+          return json(401, BAD);
+        }
 
         const now = new Date().toISOString();
-        const passwordOk = (await sha256(password)) === account.password_hash;
+        const { ok: passwordOk, needsUpgrade } = await verifyPassword(password, account.password_hash);
 
         if (account.is_active === 0) {
-          return json(403, passwordOk ? { error: "帳戶已被停用，請按忘記密碼以重設" } : BAD);
+          return json(403, passwordOk ? { error: "帳戶已被停用，請聯絡管理員或按忘記密碼重設" } : BAD);
+        }
+        // 臨時鎖定（15 分鐘）：取代以前試錯 5 次就永久設 is_active=0（防止攻擊者故意試錯鎖死已知用戶／admin）
+        if (account.locked_until && account.locked_until > now) {
+          return json(429, passwordOk ? { error: "密碼試錯太多次，請 15 分鐘後再試或按忘記密碼" } : BAD);
         }
         if (account.expiry_date < now.slice(0, 10)) {
           return json(403, passwordOk ? { error: "帳戶已過期" } : BAD);
         }
 
         if (!passwordOk) {
+          const ipN = secCounterHit(`login_ip:${clientIp}`);
           const attempts = (account.failed_attempts || 0) + 1;
           if (attempts >= 5) {
-            // Disable the account after 5 failed attempts (needs a manual reset).
-            await db.prepare("UPDATE accounts SET failed_attempts = ?, is_active = 0 WHERE id = ?")
-              .bind(attempts, account.id).run();
+            const lockUntil = new Date(Date.now() + 15 * 60 * 1000).toISOString();
+            await db.prepare("UPDATE accounts SET failed_attempts = ?, locked_until = ? WHERE id = ?")
+              .bind(attempts, lockUntil, account.id).run();
+            recordSecEvent(db, env, ctx, {
+              kind: "account_locked", severity: "high", ip: clientIp, account_id: account.id, actor: account.email,
+              route: "POST /api/login", detail: `密碼連續試錯 ${attempts} 次，臨時鎖定 15 分鐘（IP 累積 ${ipN} 次）`,
+            }, { forceWrite: true, alertNow: true, alertKey: `lock:${account.id}` });
           } else {
             await db.prepare("UPDATE accounts SET failed_attempts = ? WHERE id = ?")
               .bind(attempts, account.id).run();
+            recordSecEvent(db, env, ctx, {
+              kind: "login_fail", severity: ipN >= 8 ? "high" : "warn", ip: clientIp, account_id: account.id, actor: account.email,
+              route: "POST /api/login", detail: `密碼錯誤（第 ${attempts}/5 次；IP 累積 ${ipN} 次）`,
+            }, { alertNow: ipN === 8, alertKey: `login_ip:${clientIp}` });
           }
           return json(401, BAD);
         }
 
-        // Success — reset attempts, create session
-        await db.prepare("UPDATE accounts SET failed_attempts = 0, locked_until = NULL WHERE id = ?")
-          .bind(account.id).run();
+        // Success — reset attempts（如屬舊版無 salt SHA-256 密碼，無縫升級為 PBKDF2）
+        if (needsUpgrade) {
+          const upgraded = await hashPassword(password);
+          await db.prepare("UPDATE accounts SET password_hash = ?, failed_attempts = 0, locked_until = NULL WHERE id = ?")
+            .bind(upgraded, account.id).run();
+        } else {
+          await db.prepare("UPDATE accounts SET failed_attempts = 0, locked_until = NULL WHERE id = ?")
+            .bind(account.id).run();
+        }
         const token = randomToken();
         const expiresAt = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
         await db.prepare("INSERT INTO sessions (token, account_id, created_at, expires_at) VALUES (?, ?, ?, ?)")
@@ -7816,6 +8033,8 @@ export default {
         const em = String(email || "").trim().toLowerCase();
         if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(em))
           return json(400, { error: "電郵格式唔啱" });
+        if (rateLimited(`otp_em:${em}`, 3))
+          return json(429, { error: "驗證碼發送太頻密，請一分鐘後再試" });
         const dupEm = await db.prepare("SELECT id FROM accounts WHERE email = ?").bind(em).first();
         if (dupEm) return json(409, { error: "呢個電郵已經註冊咗" });
         const code = String(crypto.getRandomValues(new Uint32Array(1))[0] % 900000 + 100000);
@@ -7846,6 +8065,8 @@ export default {
           return json(400, { error: "密碼最少 6 個字元" });
         if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(em))
           return json(400, { error: "電郵格式唔啱" });
+        if (rateLimited(`otp_em:${em}`, 3))
+          return json(429, { error: "驗證碼發送太頻密，請一分鐘後再試" });
         const dupEm = await db.prepare("SELECT id FROM accounts WHERE email = ?").bind(em).first();
         if (dupEm) return json(409, { error: "呢個電郵已經註冊咗" });
         // OTP 驗證：過期/未寄/試錯超過 5 次都要重新攞
@@ -7854,12 +8075,16 @@ export default {
           return json(400, { error: "驗證碼過期或未發送，請撳「攞驗證碼」" });
         if (rec.attempts >= 5)
           return json(429, { error: "驗證碼試錯太多次，請重新攞過" });
-        if (String(otp || "").trim() !== rec.code) {
+        if (!timingSafeEq(String(otp || "").trim(), rec.code)) {
+          const nextAtt = (rec.attempts || 0) + 1;
           await db.prepare("UPDATE email_otps SET attempts = attempts + 1 WHERE email = ?").bind(em).run();
+          if (nextAtt >= 5) {
+            recordSecEvent(db, env, ctx, { kind: "otp_lockout", severity: "high", ip: clientIp, actor: em, route: "POST /api/register", detail: "註冊 OTP 連續試錯 5 次" }, { forceWrite: true, alertNow: true });
+          }
           return json(400, { error: "驗證碼唔啱" });
         }
         await db.prepare("DELETE FROM email_otps WHERE email = ?").bind(em).run();
-        const hash = await sha256(String(password));
+        const hash = await hashPassword(String(password));
         const role = ADMIN_EMAILS.has(em) ? "admin" : "user";
         const ins = await db.prepare(
           "INSERT INTO accounts (username, password_hash, expiry_date, email, role) VALUES (?, ?, '2099-12-31', ?, ?)"
@@ -7897,6 +8122,8 @@ export default {
         const em = String(email || "").trim().toLowerCase();
         if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(em))
           return json(400, { error: "電郵格式唔啱" });
+        if (rateLimited(`otp_em:${em}`, 3))
+          return json(429, { error: "驗證碼發送太頻密，請一分鐘後再試" });
         // 只有真存在嘅帳戶先寄 OTP，但回應永遠一樣（唔洩露 email 存唔存在）。
         const acc = await db.prepare("SELECT id FROM accounts WHERE email = ?").bind(em).first();
         if (acc) {
@@ -7933,15 +8160,20 @@ export default {
           return json(400, { error: "驗證碼過期或未發送，請撳「攞驗證碼」" });
         if (rec.attempts >= 5)
           return json(429, { error: "驗證碼試錯太多次，請重新攞過" });
-        if (String(otp || "").trim() !== rec.code) {
+        if (!timingSafeEq(String(otp || "").trim(), rec.code)) {
+          const nextAtt = (rec.attempts || 0) + 1;
           await db.prepare("UPDATE email_otps SET attempts = attempts + 1 WHERE email = ?").bind(em).run();
+          if (nextAtt >= 5) {
+            recordSecEvent(db, env, ctx, { kind: "otp_lockout", severity: "high", ip: clientIp, actor: em, route: "POST /api/reset-password", detail: "重設密碼 OTP 連續試錯 5 次" }, { forceWrite: true, alertNow: true });
+          }
           return json(400, { error: "驗證碼唔啱" });
         }
         const account = await db.prepare("SELECT * FROM accounts WHERE email = ?").bind(em).first();
         if (!account) return json(400, { error: "帳戶唔存在" });
         await db.prepare("DELETE FROM email_otps WHERE email = ?").bind(em).run();
-        const hash = await sha256(String(password));
-        // 重設密碼順便解鎖：清 failed_attempts、locked_until，重新啟用（解決「鎖咗開唔返」）。
+        const hash = await hashPassword(String(password));
+        // 重設密碼：清走所有舊 session（防被盜 token 繼續有效）＋清臨時鎖定；但若係被管理員停用（is_active=0），只清密碼錯誤鎖，保留狀態記低安全事件
+        await db.prepare("DELETE FROM sessions WHERE account_id = ?").bind(account.id).run();
         await db.prepare("UPDATE accounts SET password_hash = ?, failed_attempts = 0, locked_until = NULL, is_active = 1 WHERE id = ?")
           .bind(hash, account.id).run();
         const now2 = new Date().toISOString();
@@ -7955,7 +8187,19 @@ export default {
       // Auth guard for all other routes
       const session = await authenticate(db, request);
       if (!session) return json(401, { error: "請先登入" });
-      trackUsage(db, env, ctx, session, path);   // 異常用量警報（唔擋 request）
+      trackUsage(db, env, ctx, session, path, url.searchParams, clientIp);   // 異常用量警報（唔擋 request）
+
+      // 統一頂層權限閘門：所有 /api/admin/* 同除錯路由一律要求 admin，非 admin 即記安全事件＋Telegram 警報並回 403，
+      // 防止任何個別管理路由漏寫 isAdminSession 檢查。
+      if ((path.startsWith("/api/admin/") || path === "/api/debug-ricacorp-pages" || path === "/api/debug-ricacorp" || path.startsWith("/api/debug/"))
+          && !isAdminSession(session)) {
+        recordSecEvent(db, env, ctx, {
+          kind: "admin_probe", severity: "high", ip: clientIp,
+          account_id: session.account_id, actor: session.username,
+          route: `${method} ${path}`, detail: "非管理員嘗試存取管理／除錯路由",
+        }, { forceWrite: true, alertNow: true, alertKey: `adm:${session.account_id}` });
+        return json(403, { error: "admin only" });
+      }
 
       // （安全修正：以下兩條 route 以前公開，而家一定要登入先用得）
       if (method === "GET" && path === "/api/debug-ricacorp-pages") {
@@ -8057,7 +8301,15 @@ export default {
       // 本身已經 scope 咗 account_id，唔使行呢度。
       {
         const em = path.match(/^\/api\/estates\/(\d+)\/(listings|rental-listings|rental-trends|rental-transactions|market-temp|line-history|group-overrides|week-changes|day-changes|trends|transactions|estate-info|photos)$/);
-        if (em && !(await canReadEstate(db, session, em[1]))) return json(404, { error: "搵唔到屋苑" });
+        if (em && !(await canReadEstate(db, session, em[1]))) {
+          const n = secCounterHit(`idor:${session.account_id}`);
+          recordSecEvent(db, env, ctx, {
+            kind: "idor_probe", severity: n >= 5 ? "high" : "warn", ip: clientIp,
+            account_id: session.account_id, actor: session.username,
+            route: `${method} ${path}`, detail: `嘗試讀取未授權屋苑 estate_id=${em[1]}（累積 ${n} 次）`,
+          }, { alertNow: n === 5, alertKey: `idor:${session.account_id}` });
+          return json(404, { error: "搵唔到屋苑" });
+        }
       }
 
       // 本週變動（卡片「本週：新盤・減價・下架」撳入去睇逐個＋本週新成交）。收費功能（放盤時間軸數據）；
@@ -8413,6 +8665,18 @@ export default {
         const { name, bigestcode, district, isBigest, subscribe } = await request.json();
         if (!name || !bigestcode) return json(400, { error: "缺少屋苑資料" });
 
+        // subscribe:false（朋友屋企用）：未入 estates 表之前就要先驗朋友屋企額度，防止有人繞過額度狂加屋苑＋觸發 syncOneEstate 燒爆 D1 寫入額度
+        if (subscribe === false && !isAdminSession(session)) {
+          const sc = await getSecCfg(db);
+          const cap = isPaidSession(session) ? sc.sec_paid_max_friend_homes : sc.sec_free_max_friend_homes;
+          const have = (await db.prepare("SELECT COUNT(*) AS c FROM friend_homes WHERE account_id = ?").bind(session.account_id).first())?.c || 0;
+          if (have >= cap) {
+            return json(isPaidSession(session) ? 400 : 402, isPaidSession(session)
+              ? { error: `最多可以加 ${cap} 個朋友屋企，要刪走其中一個先加得新嘅。` }
+              : { error: `免費版最多可以加 ${cap} 個朋友屋企，升級收費版可以加更多。`, upgrade: true, feature: "朋友屋企" });
+          }
+        }
+
         let estate = await db
           .prepare("SELECT * FROM estates WHERE bigestcode = ?")
           .bind(bigestcode)
@@ -8437,12 +8701,19 @@ export default {
             .prepare("SELECT * FROM estates WHERE bigestcode = ?")
             .bind(bigestcode)
             .first();
-        } else if (estate.is_disabled) {
+        } else if (estate.is_disabled && subscribe !== false) {
           await db.prepare("UPDATE estates SET is_disabled = 0 WHERE id = ?").bind(estate.id).run();
           estate = { ...estate, is_disabled: 0 };
         }
         if (subscribe === false) {
-          // one-off：抓齊各源放盤+成交（syncOneEstate），唔訂閱
+          // one-off：同樣受 sec_onboard_per_day 新屋苑完整 sync 名額保護（enrichFriendHome 本身會自己抓該單位過往成交＋估值）
+          await ensureSyncLog(db);
+          const everSyncedOne = await db.prepare(
+            "SELECT 1 FROM sync_log WHERE estate_id = ? AND kind = 'listings' AND ok = 1 LIMIT 1"
+          ).bind(estate.id).first();
+          if (!everSyncedOne && !(await claimOnboardSlot(db, estate.id, { force: isAdminSession(session) }))) {
+            return json(200, { ok: true, estate, oneOff: true, queued: true });
+          }
           let changes = null;
           try { changes = await syncOneEstate(db, estate); } catch (_) { /* 部分失敗照返 estate */ }
           return json(200, { ok: true, estate, oneOff: true, changes });
@@ -9247,6 +9518,15 @@ export default {
           }
         }
         if (!estateName || !blockNum || !floorNum || !flatLetter) { await refundTry(); return json(400, { error: "Missing params" }); }
+        if (estateId && isPaidSession(session) && !(await canReadEstate(db, session, estateId))) {
+          const n = secCounterHit(`idor:${session.account_id}`);
+          recordSecEvent(db, env, ctx, {
+            kind: "idor_probe", severity: n >= 5 ? "high" : "warn", ip: clientIp,
+            account_id: session.account_id, actor: session.username,
+            route: "GET /api/hangseng-valuation", detail: `嘗試查詢未授權屋苑估值 estateId=${estateId}（累積 ${n} 次）`,
+          }, { alertNow: n === 5, alertKey: `idor:${session.account_id}` });
+          return json(404, { error: "搵唔到屋苑" });
+        }
         const done = async (body) => { await finishTry("ok"); return json(200, body); };
 
         try {
@@ -9606,11 +9886,22 @@ export default {
       }
 
       if (method === "PATCH" && path.match(/^\/api\/estates\/\d+$/)) {
+        // 全局 estates 表（影響所有用戶嘅同步開關同 ricacorp_url）：只准 admin 改，並且白名單驗證 ricacorp_url 防 Stored SSRF
+        if (!isAdminSession(session)) {
+          recordSecEvent(db, env, ctx, {
+            kind: "admin_probe", severity: "high", ip: clientIp,
+            account_id: session.account_id, actor: session.username,
+            route: `${method} ${path}`, detail: "非管理員嘗試修改全局 estates 設定",
+          }, { forceWrite: true, alertNow: true, alertKey: `adm:${session.account_id}` });
+          return json(403, { error: "admin only" });
+        }
         const estateId = path.split("/")[3];
         const body = await request.json();
         if (body.ricacorp_url !== undefined) {
+          const ru = body.ricacorp_url ? pubUrl(String(body.ricacorp_url), ["www.ricacorp.com"]) : null;
+          if (body.ricacorp_url && !ru) return json(400, { error: "ricacorp_url 只准 https://www.ricacorp.com/..." });
           await db.prepare("UPDATE estates SET ricacorp_url = ? WHERE id = ?")
-            .bind(body.ricacorp_url || null, estateId).run();
+            .bind(ru, estateId).run();
         }
         for (const s of SOURCES) {
           if (body[s.enabledCol] !== undefined) {
@@ -9622,6 +9913,7 @@ export default {
       }
 
       if (method === "POST" && path === "/api/admin/backfill-ricacorp-floors") {
+        if (!isAdminSession(session)) return json(403, { error: "admin only" });
         const { results: estates } = await db.prepare(
           "SELECT id, name FROM estates WHERE ricacorp_enabled = 1 AND (is_disabled = 0 OR is_disabled IS NULL)"
         ).all();
@@ -9643,6 +9935,7 @@ export default {
       }
 
       if (method === "POST" && path === "/api/admin/enable-ricacorp-all") {
+        if (!isAdminSession(session)) return json(403, { error: "admin only" });
         await db.prepare("UPDATE estates SET ricacorp_enabled = 1").run();
         const { results } = await db.prepare("SELECT id, name FROM estates WHERE ricacorp_enabled = 1").all();
         return json(200, { ok: true, updated: results });
@@ -10576,6 +10869,14 @@ export default {
       }
 
       if (method === "PUT" && path === "/api/settings") {
+        if (!isAdminSession(session)) {
+          recordSecEvent(db, env, ctx, {
+            kind: "admin_probe", severity: "high", ip: clientIp,
+            account_id: session.account_id, actor: session.username,
+            route: "PUT /api/settings", detail: "非管理員嘗試修改全局 settings",
+          }, { forceWrite: true, alertNow: true, alertKey: `adm:${session.account_id}` });
+          return json(403, { error: "admin only" });
+        }
         await db.prepare("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)").run();
         const { notes_options } = await request.json();
         await db.prepare("INSERT INTO settings (key, value) VALUES ('notes_options', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
@@ -11135,6 +11436,9 @@ export default {
 
       // 抓過往成交+估值存落 DB（新增/編輯後前端 call 一次；慢，約 10–30 秒）
       if (method === "POST" && path.match(/^\/api\/friend-homes\/\d+\/enrich$/)) {
+        if (rateLimited(`fhenrich:${session.account_id}`, 10)) {
+          return json(429, { error: "重試太頻密，請一分鐘後再試" });
+        }
         const fhId = Number(path.split("/")[3]);
         const home = await db.prepare(`
           SELECT f.*, e.name AS estate_name FROM friend_homes f JOIN estates e ON e.id = f.estate_id
@@ -11153,6 +11457,7 @@ export default {
       }
 
       if (method === "POST" && path === "/api/admin/migrate-centanet-enabled") {
+        if (!isAdminSession(session)) return json(403, { error: "admin only" });
         await db.prepare("ALTER TABLE estates ADD COLUMN centanet_enabled INTEGER DEFAULT 1").run().catch(() => {});
         await db.prepare("UPDATE estates SET centanet_enabled = 1 WHERE centanet_enabled IS NULL").run();
         return json(200, { ok: true });
@@ -11212,6 +11517,7 @@ export default {
       }
 
       if (method === "POST" && path === "/api/admin/dedupe-transactions") {
+        if (!isAdminSession(session)) return json(403, { error: "admin only" });
         if (url.searchParams.get("force") === "1") {
           // 兩個 flag 都要清：txn_combo_dedup 係舊版（key 用原始 building），
           // txn_bldgkey_dedup 係現行版（key 用正規化座號）。淨係清舊嗰個
@@ -11656,11 +11962,25 @@ export default {
         await ensureApiUsage(db);
         const day = /^\d{4}-\d{2}-\d{2}$/.test(url.searchParams.get("day") || "") ? url.searchParams.get("day") : hkDateStr();
         const { results } = await db.prepare(
-          `SELECT u.account_id, a.email, a.tier, u.hits,
+          `SELECT u.account_id, a.email, a.tier, u.hits, COALESCE(u.data_hits, 0) AS data_hits,
                   (SELECT COUNT(*) FROM api_usage_estates e WHERE e.day = u.day AND e.account_id = u.account_id) AS estates
-           FROM api_usage u LEFT JOIN accounts a ON a.id = u.account_id WHERE u.day = ? ORDER BY u.hits DESC LIMIT 30`).bind(day).all();
+           FROM api_usage u LEFT JOIN accounts a ON a.id = u.account_id WHERE u.day = ? ORDER BY u.data_hits DESC, u.hits DESC LIMIT 30`).bind(day).all();
         const sc = await getSecCfg(db);
-        return json(200, { day, limits: { hits: sc.sec_usage_alert_hits, estates: sc.sec_usage_alert_estates }, rows: results });
+        return json(200, { day, limits: { hits: sc.sec_usage_alert_hits, data_hits: sc.sec_usage_alert_data_hits, estates: sc.sec_usage_alert_estates }, rows: results });
+      }
+      // 安全日誌（admin 專用）：檢視最近入侵探測／爆破／越權／異常抽數據事件＋過去 24 小時統計
+      if (method === "GET" && path === "/api/admin/security-events") {
+        if (!isAdminSession(session)) return json(403, { error: "admin only" });
+        await ensureSecurityLog(db);
+        const limit = Math.min(200, Math.max(10, parseInt(url.searchParams.get("limit"), 10) || 100));
+        const kind = (url.searchParams.get("kind") || "").trim();
+        const events = kind
+          ? (await db.prepare("SELECT * FROM security_events WHERE kind = ? ORDER BY id DESC LIMIT ?").bind(kind, limit).all()).results
+          : (await db.prepare("SELECT * FROM security_events ORDER BY id DESC LIMIT ?").bind(limit).all()).results;
+        const { results: summary24h } = await db.prepare(
+          "SELECT kind, severity, COUNT(*) AS count FROM security_events WHERE created_at >= datetime('now', '-24 hours') GROUP BY kind, severity ORDER BY count DESC"
+        ).all();
+        return json(200, { summary_24h: summary24h, events });
       }
       if (method === "GET" && path === "/api/admin/usage-stats") {
         if (!isAdminSession(session)) return json(403, { error: "admin only" });
@@ -11747,6 +12067,7 @@ export default {
       }
 
       if (method === "POST" && path === "/api/admin/backfill-centanet-source") {
+        if (!isAdminSession(session)) return json(403, { error: "admin only" });
         const result = await db.prepare(
           `UPDATE listings SET source = 'centanet' WHERE source IS NULL`
         ).run();
@@ -11754,6 +12075,7 @@ export default {
       }
 
       if (method === "POST" && path === "/api/admin/normalize-units") {
+        if (!isAdminSession(session)) return json(403, { error: "admin only" });
         const result = await db.prepare(`
           UPDATE listings
           SET unit = CAST(CAST(REPLACE(unit,'室','') AS INTEGER) AS TEXT) || '室'

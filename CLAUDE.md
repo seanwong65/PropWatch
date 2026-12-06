@@ -106,10 +106,13 @@ CSP 已鎖 `connect-src`（只准 call 自己 worker）同 `img-src`（self + da
 就算俾人注入咗 script 都運唔到數據出第三方。加新外部資源（CDN/font/API）前
 要諗清楚係咪真係需要，需要就精準加落 CSP，唔准放寬做通配。
 
-### 改完點 verify
+### 改完點 verify（安全＋效能＋部署確認 — 強制）
 
-新 endpoint：冇 token call 一下要 401。新 render 位：入個 `<img src=x onerror=alert(1)>`
-做測試數據，睇佢 render 做文字。跨帳戶：開個臨時帳戶確認睇唔到人哋數據，測完清走。
+1. **安全驗證**：新 endpoint 冇 token call 一下要 401；非 admin 打管理 route 要 403；新 render 位入 `<img src=x onerror=alert(1)>` 要 render 做純文字；跨帳戶確認睇唔到人哋數據。
+2. **效能檢查（Performance Check — 每次改動必做）**：
+   - 每次改動都要實測／核對會唔會影響效能（API 耗時、Cloudflare Workers Free 10ms CPU 上限、每 request D1 query 數、`rows_read`／`rows_written`、前端 bundle 大小）。
+   - **如果有 significant impact（例如明顯增加延遲、CPU 耗時或 D1 讀寫額度），必須主動明確通知用戶**，講清楚新舊差距同取捨。
+3. **Production 部署前必須 Confirm**：每次 deploy 上 production 之前，先向用戶列出改動內容、測試結果同 Performance Check 結果，**等用戶 confirm 先 merge 及 deploy**，唔好直接 deploy。
 
 ## 其他
 
