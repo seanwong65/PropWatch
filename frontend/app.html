@@ -6093,7 +6093,7 @@ async function loadEstates() {
     initDragSort();
     initTouchSort();
   } catch (err) {
-    list.innerHTML = `<div class="sidebar-empty">載入失敗：${err.message}</div>`;
+    list.innerHTML = `<div class="sidebar-empty">載入失敗：${escHtml(err.message)}</div>`;
   }
 }
 
@@ -6372,7 +6372,7 @@ async function doSearch(keyword) {
     autocomplete.classList.remove("hidden");
   } catch (err) {
     console.error("Search error:", err);
-    autocomplete.innerHTML = `<div class="autocomplete-item" style="color:var(--down)">搜尋失敗：${err.message}</div>`;
+    autocomplete.innerHTML = `<div class="autocomplete-item" style="color:var(--down)">搜尋失敗：${escHtml(err.message)}</div>`;
     autocomplete.classList.remove("hidden");
   }
 }
@@ -6670,7 +6670,7 @@ async function showEstate(id, name, district) {
       if (btn) btn.textContent = `睇樓記錄(${r?.viewings?.length || 0})`;
     }).catch(() => {});
   } catch (err) {
-    main.innerHTML = `<div class="welcome"><p>載入失敗：${err.message}</p></div>`;
+    main.innerHTML = `<div class="welcome"><p>載入失敗：${escHtml(err.message)}</p></div>`;
   }
 }
 
@@ -7220,7 +7220,7 @@ async function showHSHistory(block, floor, flat, estateId) {
     `).join('');
     content.innerHTML = `<table class="history-table"><thead><tr><th>查詢日期</th><th>估值</th><th>估值日期</th></tr></thead><tbody>${rows}</tbody></table>`;
   } catch (err) {
-    document.getElementById("hsHistoryContent").innerHTML = `<div class="no-data">載入失敗：${err.message}</div>`;
+    document.getElementById("hsHistoryContent").innerHTML = `<div class="no-data">載入失敗：${escHtml(err.message)}</div>`;
   }
 }
 
@@ -10265,7 +10265,7 @@ async function loadTransactions(estateId, offset, append) {
       if (btn) { btn.disabled = false; btn.textContent = '載入更多…'; }
       toast(`載入失敗：${err.message}`, 'error');
     } else {
-      panel.innerHTML = `<div class="listings-section"><div class="no-data">載入失敗：${err.message}</div></div>`;
+      panel.innerHTML = `<div class="listings-section"><div class="no-data">載入失敗：${escHtml(err.message)}</div></div>`;
     }
   }
 }
